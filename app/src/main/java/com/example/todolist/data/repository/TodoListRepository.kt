@@ -206,9 +206,23 @@ class TodoListRepository(
 
     // Users / Auth
     suspend fun login(identifier: String, password: String): Result<UserEntity> {
-        // 1. Try Retrofit login endpoint first
+        // 1. Check local Room database first
+        val localUser = userDao.getUserByIdentifier(identifier)
+        if (localUser != null) {
+            if (localUser.password == password) {
+                _currentUser.value = localUser
+                syncDataWithServer()
+                return Result.success(localUser)
+            } else {
+                return Result.failure(Exception("Contraseña incorrecta"))
+            }
+        }
+
+        // 2. Local user not found -> Attempt server authentication
+        var isServerReachable = false
         try {
             val response = apiService.login(AuthRequest(name = identifier, password = password))
+            isServerReachable = true
             if (response.isSuccessful && response.body() != null) {
                 val authBody = response.body()!!
                 if (authBody.success && authBody.access) {
@@ -252,28 +266,41 @@ class TodoListRepository(
                     syncDataWithServer()
                     return Result.success(user)
                 } else if (!authBody.access) {
-                    // Password was incorrect (access: false)
                     return Result.failure(Exception("Contraseña incorrecta"))
+                }
+            }
+        } catch (_: Exception) {
+            isServerReachable = false
+        }
+
+        // 3. If account is not in local Room database AND server is unreachable
+        if (!isServerReachable) {
+            return Result.failure(Exception("Sin conexión con el servidor y la cuenta no está registrada en este dispositivo"))
+        }
+
+        return Result.failure(Exception("El usuario no se encuentra registrado"))
+    }
+
+    suspend fun registerUser(name: String, email: String, password: String): Result<UserEntity> {
+        // 1. Check if email already exists locally in Room
+        val existingLocalUser = userDao.getUserByEmail(email)
+        if (existingLocalUser != null) {
+            return Result.failure(Exception("El correo electrónico ya se encuentra registrado"))
+        }
+
+        // 2. Check if email already exists remotely on the server
+        try {
+            val usersResponse = apiService.getUsers()
+            if (usersResponse.isSuccessful && usersResponse.body() != null) {
+                val remoteExists = usersResponse.body()!!.any {
+                    it.email.equals(email, ignoreCase = true)
+                }
+                if (remoteExists) {
+                    return Result.failure(Exception("El correo electrónico ya se encuentra registrado"))
                 }
             }
         } catch (_: Exception) { }
 
-        // 2. Check local Room database if offline or server endpoint unavailable
-        val localUser = userDao.getUserByIdentifier(identifier)
-        if (localUser != null) {
-            if (localUser.password == password) {
-                _currentUser.value = localUser
-                syncDataWithServer()
-                return Result.success(localUser)
-            } else {
-                return Result.failure(Exception("Contraseña incorrecta"))
-            }
-        }
-
-        return Result.failure(Exception("Usuario o contraseña incorrectos"))
-    }
-
-    suspend fun registerUser(name: String, email: String, password: String): Result<UserEntity> {
         val photoUrl = "http://localhost"
         var newUser = UserEntity(
             name = name,
